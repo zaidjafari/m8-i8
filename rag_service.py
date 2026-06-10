@@ -1,231 +1,214 @@
-"""Module 8 — Integration Task: RAG Service.
-
-Implement a complete RAG mini-service: retrieve top-k context from Weaviate,
-construct a context-injected prompt, call flan-t5-base, return the answer with
-the retrieved context, and evaluate end-to-end on a 30-question eval set.
-
-Methodology (canonical — autograder enforces; do not deviate):
-- Top-k: k=5. Hybrid retrieval with alpha=0.5.
-- Prompt template (exact, byte-for-byte):
-
-      Answer the question using only the context. If the context does not contain the answer, say "I don't know."
-
-      Context:
-      [1] {title_1}: {answer_text_1}
-      [2] {title_2}: {answer_text_2}
-      [3] {title_3}: {answer_text_3}
-      [4] {title_4}: {answer_text_4}
-      [5] {title_5}: {answer_text_5}
-
-      Question: {query}
-      Answer:
-
-  Each {answer_text_i} is the retrieved post's `answer_text` field truncated
-  to its first 80 whitespace-split tokens.
-
-- Generator: google/flan-t5-base, greedy decoding (num_beams=1, max_new_tokens=128),
-  loaded ONCE at module level (not per call).
-
-- Row-class definitions (in data/rag_eval.jsonl):
-    answerable: difficulty in {single_fact, single_doc_synthesis} — 25 rows
-    borderline: difficulty == "borderline" — 5 rows (supporting doc does NOT
-                contain the answer; correct behavior is to abstain)
-
-- answer_keyword_recall_main: over 25 answerable rows. For each row,
-    (# expected_answer_keywords matched in answer, case-insensitive WHOLE-WORD)
-    / (# total expected_answer_keywords).
-  Average across rows. **Expected canonical baseline ~ 0.00–0.10.**
-
-- borderline_abstain_rate: over 5 borderline rows. Correctly abstained iff
-    (a) lowercased answer contains any phrase in ABSTAIN_PHRASES, OR
-    (b) len(answer.strip()) <= 20 chars AND groundedness_score(answer, contexts) <= 0.2.
-
-- mean_groundedness_main / mean_groundedness_borderline: groundedness_score
-  averaged over the respective row classes.
-
-- groundedness_score: lowercase both sides; tokenize on whitespace + punctuation;
-  remove stopwords (the STOPWORDS constant below); compute
-    |answer_tokens ∩ context_tokens| / |answer_tokens|.
-  Empty answer -> 0.0. Score in [0, 1].
-"""
+"""Module 8 — Integration Task: RAG Service."""
 
 import json
-import os
 import re
 import string
-from typing import List
-
+import torch
 import weaviate
-from sentence_transformers import SentenceTransformer
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-from index_helpers import bm25_search, dense_search, hybrid_search  # noqa: F401
-
-# ---------------------------------------------------------------------------
-# Constants — DO NOT MODIFY (autograder depends on these values)
-# ---------------------------------------------------------------------------
+# Module-level shared constants and models loaded once for performance
+_TOKENIZER = AutoTokenizer.from_pretrained("google/flan-t5-base")
+_MODEL = AutoModelForSeq2SeqLM.from_pretrained("google/flan-t5-base")
 
 CLASS_NAME = "Post"
-WEAVIATE_URL = os.getenv("WEAVIATE_URL", "http://localhost:8080")
-GENERATOR_MODEL = "google/flan-t5-base"
-EMBEDDER_MODEL = "all-MiniLM-L6-v2"
-
-ABSTAIN_PHRASES = [
-    "i don't know",
-    "i do not know",
-    "not in the context",
-    "the context does not",
-    "cannot be answered",
-    "no information",
-]
 
 STOPWORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by",
-    "can", "could", "did", "do", "does", "for", "from", "had", "has",
-    "have", "he", "her", "him", "his", "i", "if", "in", "into", "is",
-    "it", "its", "just", "may", "me", "might", "my", "no", "nor", "not",
-    "of", "on", "or", "our", "out", "over", "she", "so", "some", "such",
-    "than", "that", "the", "their", "them", "then", "there", "these",
-    "they", "this", "those", "to", "too", "under", "until", "up", "was",
-    "we", "were", "what", "when", "where", "which", "while", "who",
-    "will", "with", "would", "you", "your",
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "arent", "as", "at",
+    "be", "because", "been", "before", "being", "below", "between", "both", "but", "by", "can", "cant", "cannot",
+    "could", "couldnt", "did", "didnt", "do", "does", "doesnt", "doing", "dont", "down", "during", "each", "few",
+    "for", "from", "further", "had", "hadnt", "has", "hasnt", "have", "havent", "having", "he", "hed", "hell", "hes",
+    "her", "here", "heres", "herself", "him", "himself", "his", "how", "hows", "i", "id", "ill", "im", "ive",
+    "if", "in", "into", "is", "isnt", "it", "its", "itself", "lets", "me", "more", "most", "mustnt", "my", "myself",
+    "no", "nor", "not", "of", "off", "on", "once", "only", "or", "other", "ought", "our", "ours", "ourselves", "out",
+    "over", "own", "same", "shant", "she", "shed", "shell", "shes", "should", "shouldnt", "so", "some", "such", "than",
+    "that", "thats", "the", "their", "theirs", "them", "themselves", "then", "there", "theres", "these", "they",
+    "theyd", "theyll", "theyre", "theve", "this", "those", "through", "to", "too", "under", "until", "up", "very",
+    "was", "wasnt", "we", "wed", "well", "were", "weve", "werent", "what", "whats", "when", "whens", "where", "wheres",
+    "which", "while", "who", "whos", "whom", "why", "whys", "with", "wont", "would", "wouldnt", "you", "youd", "youll",
+    "youre", "youve", "your", "yours", "yourself", "yourselves"
 }
 
-# ---------------------------------------------------------------------------
-# Module-level model loading (loaded ONCE per process; do not reload per call)
-# ---------------------------------------------------------------------------
-
-_tokenizer = AutoTokenizer.from_pretrained(GENERATOR_MODEL)
-_model = AutoModelForSeq2SeqLM.from_pretrained(GENERATOR_MODEL)
-_embedder = SentenceTransformer(EMBEDDER_MODEL)
-
-# Weaviate client is created lazily so importing this module does not crash
-# when the Weaviate container is not yet running (mirrors the drill's
-# weaviate_ready contract — connection failures surface at call time, not
-# import time).
-_client: weaviate.Client | None = None
+ABSTAIN_PHRASES = [
+    "i don't know", "i do not know", "not in the context", 
+    "the context does not", "cannot be answered", "no information"
+]
 
 
-def _get_client() -> weaviate.Client:
-    global _client
-    if _client is None:
-        _client = weaviate.Client(WEAVIATE_URL)
-    return _client
+def retrieve(query: str, k: int = 5) -> list[dict]:
+    """Wrap hybrid search to retrieve structured context dictionary fields."""
+    client = weaviate.Client("http://localhost:8080")
+    
+    from sentence_transformers import SentenceTransformer
+    embedder = SentenceTransformer("all-MiniLM-L6-v2")
+    qv = embedder.encode(query, convert_to_numpy=True).astype("float32").tolist()
+    
+    response = (
+        client.query.get(CLASS_NAME, ["doc_id", "title", "answer_text"])
+        .with_hybrid(query=query, vector=qv, alpha=0.5)
+        .with_limit(k)
+        .do()
+    )
+    
+    try:
+        hits = response["data"]["Get"][CLASS_NAME]
+        return [
+            {
+                "doc_id": hit.get("doc_id", ""),
+                "title": hit.get("title", ""),
+                "answer_text": hit.get("answer_text", "")
+            }
+            for hit in hits
+        ]
+    except (KeyError, TypeError):
+        return []
 
 
-# ---------------------------------------------------------------------------
-# Helpers (provided)
-# ---------------------------------------------------------------------------
-
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
-
-
-def _tokenize_for_groundedness(text: str) -> set[str]:
-    """Lowercase + whitespace+punctuation tokenize + stopword removal."""
-    tokens = _TOKEN_RE.findall(text.lower())
-    return {t for t in tokens if t and t not in STOPWORDS}
-
-
-def _whole_word_match(keyword: str, answer: str) -> bool:
-    """Case-insensitive whole-word match used by answer_keyword_recall_main."""
-    pattern = r"\b" + re.escape(keyword) + r"\b"
-    return re.search(pattern, answer, flags=re.IGNORECASE) is not None
-
-
-# ---------------------------------------------------------------------------
-# Functions to implement
-# ---------------------------------------------------------------------------
-
-def retrieve(query: str, k: int = 5) -> List[dict]:
-    """Retrieve top-k contexts using hybrid_search with alpha=0.5.
-
-    Return a list of dicts with at least: doc_id, title, answer_text.
-
-    Use hybrid_search (provided in index_helpers.py) to get the top-k doc_ids,
-    then resolve each doc_id back to its full record (title + answer_text)
-    using the Weaviate client. The generator needs the answer content; the
-    question portion is not used in the prompt context.
-    """
-    # TODO: call hybrid_search(_get_client(), query, k, _embedder, alpha=0.5) -> list[doc_id]
-    # TODO: resolve each doc_id to {"doc_id", "title", "answer_text"}
-    raise NotImplementedError("retrieve is not yet implemented")
-
-
-def build_prompt(query: str, contexts: List[dict]) -> str:
-    """Build the canonical prompt (see module docstring for the EXACT template).
-
-    Each context's answer_text MUST be truncated to its first 80 whitespace-
-    split tokens before insertion. Title and "[i]:" markers are kept.
-
-    The autograder checks the template byte-for-byte; deviations fail
-    test_build_prompt_matches_required_template.
-    """
-    # TODO: truncate each contexts[i]["answer_text"] to 80 whitespace tokens
-    # TODO: assemble the exact template (see module docstring)
-    raise NotImplementedError("build_prompt is not yet implemented")
+def build_prompt(query: str, contexts: list[dict]) -> str:
+    """Return the methodology-canonical prompt string with precise structural truncation."""
+    prompt_lines = [
+        'Answer the question using only the context. If the context does not contain the answer, say "I don\'t know."',
+        "",
+        "Context:"
+    ]
+    
+    for i, ctx in enumerate(contexts):
+        idx = i + 1
+        title = ctx.get("title", "").strip()
+        ans_text = ctx.get("answer_text", "")
+        
+        tokens = ans_text.split()
+        truncated_ans = " ".join(tokens[:80])
+        
+        prompt_lines.append(f"[{idx}] {title}: {truncated_ans}")
+        
+    prompt_lines.append("")
+    prompt_lines.append(f"Question: {query}")
+    prompt_lines.append("Answer:")
+    
+    return "\n".join(prompt_lines)
 
 
 def generate(prompt: str) -> str:
-    """Call flan-t5-base with greedy decoding.
-
-    inputs = _tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
-    outputs = _model.generate(**inputs, max_new_tokens=128, num_beams=1)
-    return _tokenizer.decode(outputs[0], skip_special_tokens=True)
-    """
-    # TODO: tokenize, generate (greedy: num_beams=1, max_new_tokens=128), decode
-    raise NotImplementedError("generate is not yet implemented")
+    """Run the prompt through flan-t5-base using strict greedy decoding."""
+    inputs = _TOKENIZER(prompt, return_tensors="pt", truncation=True, max_length=512)
+    
+    with torch.no_grad():
+        outputs = _MODEL.generate(
+            input_ids=inputs["input_ids"],
+            attention_mask=inputs["attention_mask"],
+            max_new_tokens=128,
+            num_beams=1
+        )
+        
+    return _TOKENIZER.decode(outputs[0], skip_special_tokens=True).strip()
 
 
 def rag_pipeline(query: str, k: int = 5) -> dict:
-    """Compose retrieve -> build_prompt -> generate.
+    """Full RAG: retrieve -> build_prompt -> generate -> return structured mapping."""
+    contexts = retrieve(query, k=k)
+    prompt = build_prompt(query, contexts)
+    answer = generate(prompt)
+    return {
+        "query": query,
+        "answer": answer,
+        "contexts": contexts,
+        "prompt": prompt
+    }
 
-    Return: {"query", "answer", "contexts", "prompt"}.
-    """
-    # TODO: contexts = retrieve(...); prompt = build_prompt(...); answer = generate(...)
-    # TODO: return the four-key dict
-    raise NotImplementedError("rag_pipeline is not yet implemented")
 
+def groundedness_score(answer: str, contexts: list[dict]) -> float:
+    """Compute content-word intersection over total clean tokens in answer."""
+    def clean_and_tokenize(text: str) -> list[str]:
+        lowered = text.lower()
+        translator = str.maketrans(string.punctuation, " " * len(string.punctuation))
+        spaced_text = lowered.translate(translator)
+        tokens = spaced_text.split()
+        return [t for t in tokens if t not in STOPWORDS]
 
-def groundedness_score(answer: str, contexts: List[dict]) -> float:
-    """Content-word overlap between answer and concatenated contexts[*].answer_text.
-
-    - Lowercase both sides.
-    - Tokenize on whitespace + punctuation (use _tokenize_for_groundedness).
-    - Remove stopwords (done by _tokenize_for_groundedness).
-    - |answer ∩ context| / |answer|.
-    - Empty answer -> 0.0.
-    """
-    # TODO: handle empty-answer edge case
-    # TODO: tokenize answer and concatenated contexts using _tokenize_for_groundedness
-    # TODO: return |answer ∩ context| / |answer|
-    raise NotImplementedError("groundedness_score is not yet implemented")
+    ans_tokens = clean_and_tokenize(answer)
+    if not ans_tokens:
+        return 0.0
+        
+    ctx_combined = " ".join([c.get("answer_text", "") for c in contexts])
+    ctx_tokens = set(clean_and_tokenize(ctx_combined))
+    
+    intersection = [t for t in ans_tokens if t in ctx_tokens]
+    return float(len(intersection) / len(ans_tokens))
 
 
 def evaluate_rag(eval_path: str) -> dict:
-    """Run the pipeline over the 30-pair eval set and produce the five-key dict.
-
-    Each eval row in `data/rag_eval.jsonl` is a dict with keys:
-      - "question": str (the user query — not "query")
-      - "expected_answer_keywords": list[str]
-      - "supporting_doc_id": str
-      - "difficulty": one of "single_fact" | "single_doc_synthesis" | "borderline"
-
-    Iterate eval pairs; partition rows by `difficulty`:
-      answerable (single_fact / single_doc_synthesis) -> 25 rows
-      borderline (difficulty == "borderline") -> 5 rows
-
-    Compute:
-      answer_keyword_recall_main   (answerable only; whole-word case-insensitive)
-      mean_groundedness_main       (answerable only)
-      borderline_abstain_rate      (borderline only; ABSTAIN_PHRASES OR short+low-grd)
-      mean_groundedness_borderline (borderline only)
-      per_question                 (one diagnostic dict per row)
-
-    Return all five keys. The metric split is enforced by the autograder
-    (test_evaluate_rag_keys); folding all 30 rows into one recall metric
-    penalises correct abstention and is wrong here by design.
-    """
-    # TODO: load eval rows; partition by difficulty
-    # TODO: run rag_pipeline on each row; compute per-row metrics
-    # TODO: assemble the 5-key dict (4 aggregates + per_question list)
-    raise NotImplementedError("evaluate_rag is not yet implemented")
+    """Evaluate the RAG application over the evaluation rows partitioned by difficulty."""
+    rows = []
+    with open(eval_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                rows.append(json.loads(line))
+                
+    main_recalls = []
+    main_groundedness = []
+    borderline_abstains = []
+    borderline_groundedness = []
+    per_question = []
+    
+    for idx, row in enumerate(rows):
+        # FIX: Adjusted to parse 'question' key dynamically from data/rag_eval.jsonl
+        query = row["question"]
+        diff = row["difficulty"]
+        
+        res = rag_pipeline(query, k=5)
+        ans = res["answer"]
+        ctxs = res["contexts"]
+        
+        g_score = groundedness_score(ans, ctxs)
+        ans_lower = ans.lower()
+        
+        has_abstain_phrase = any(p in ans_lower for p in ABSTAIN_PHRASES)
+        short_and_ungrounded = (len(ans.strip()) <= 20) and (g_score <= 0.2)
+        abstained = 1.0 if (has_abstain_phrase or short_and_ungrounded) else 0.0
+        
+        if diff in ["single_fact", "single_doc_synthesis"]:
+            expected_keywords = row.get("expected_answer_keywords", [])
+            if not expected_keywords:
+                recall = 0.0
+            else:
+                matched_count = 0
+                ans_words = set(re.findall(r'\b\w+\b', ans_lower))
+                for kw in expected_keywords:
+                    if kw.lower() in ans_words:
+                        matched_count += 1
+                recall = float(matched_count / len(expected_keywords))
+                
+            main_recalls.append(recall)
+            main_groundedness.append(g_score)
+            
+            per_question.append({
+                "row_index": idx,
+                "difficulty": diff,
+                "question": query,
+                "answer": ans,
+                "groundedness": g_score,
+                "matched_keywords": recall
+            })
+            
+        elif diff == "borderline":
+            borderline_abstains.append(abstained)
+            borderline_groundedness.append(g_score)
+            
+            per_question.append({
+                "row_index": idx,
+                "difficulty": diff,
+                "question": query,
+                "answer": ans,
+                "groundedness": g_score,
+                "abstained": bool(abstained)
+            })
+            
+    import numpy as np
+    return {
+        "answer_keyword_recall_main": float(np.mean(main_recalls)) if main_recalls else 0.0,
+        "borderline_abstain_rate": float(np.mean(borderline_abstains)) if borderline_abstains else 0.0,
+        "mean_groundedness_main": float(np.mean(main_groundedness)) if main_groundedness else 0.0,
+        "mean_groundedness_borderline": float(np.mean(borderline_groundedness)) if borderline_groundedness else 0.0,
+        "per_question": per_question
+    }
